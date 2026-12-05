@@ -18,10 +18,12 @@
 //! the UI shows the plan before anything is signalled.
 
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 use sysinfo::{Pid, System};
 
 #[cfg(target_os = "windows")]
@@ -88,6 +90,8 @@ pub struct OptimizeOptions {
     pub protect_dirs: Vec<String>,
     /// PIDs explicitly unchecked by the user in the preview modal.
     pub exclude_pids: Vec<u32>,
+    /// Process names (case-insensitive) explicitly unchecked by the user.
+    pub exclude_names: Vec<String>,
 }
 
 impl Default for OptimizeOptions {
@@ -96,6 +100,7 @@ impl Default for OptimizeOptions {
             min_memory_mb: 150,
             protect_dirs: Vec::new(),
             exclude_pids: Vec::new(),
+            exclude_names: Vec::new(),
         }
     }
 }
@@ -125,6 +130,46 @@ const SYSTEM_DENYLIST: &[&str] = &[
     "idle",
     "secure system",
     "memory compression",
+    "conhost.exe",
+    "openconsole.exe",
+    "dllhost.exe",
+    "applicationframehost.exe",
+    "backgroundtaskhost.exe",
+    "wmiprvse.exe",
+    "smartscreen.exe",
+    "securityhealthsystray.exe",
+    "lockapp.exe",
+    "searchapp.exe",
+    "searchui.exe",
+    "shellhost.exe",
+    "widgets.exe",
+    "widgetservice.exe",
+    "phoneexperiencehost.exe",
+    "systemsettings.exe",
+    "systemsettingsbroker.exe",
+    "dataexchangehost.exe",
+    "pickerhost.exe",
+    "taskmgr.exe",
+    "werfault.exe",
+];
+
+/// Generic multi-tenant runtimes/shells whose threshold stays per-PID so one
+/// unrelated heavy instance does not pull in every other instance of that tool.
+const GENERIC_RUNTIME_NAMES: &[&str] = &[
+    "node.exe",
+    "python.exe",
+    "pythonw.exe",
+    "java.exe",
+    "javaw.exe",
+    "dotnet.exe",
+    "cmd.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "ruby.exe",
+    "perl.exe",
+    "php.exe",
+    "bash.exe",
+    "wsl.exe",
 ];
 
 /// Exact names that are part of the Steam / Aether / anti-cheat chain.
@@ -266,6 +311,31 @@ fn under_protected_dir(exe: &str, protect_dirs: &[String]) -> bool {
     })
 }
 
+fn is_generic_runtime(name: &str) -> bool {
+    let name_lower = lower(name);
+    GENERIC_RUNTIME_NAMES
+        .iter()
+        .any(|entry| *entry == name_lower)
+}
+
+fn safety_keep_reason(
+    name: &str,
+    exe: &str,
+    same_user: bool,
+    protect_dirs: &[String],
+) -> Option<&'static str> {
+    if !same_user {
+        return Some("another user / system account");
+    }
+    if is_system_critical(name) {
+        return Some("session-critical Windows process");
+    }
+    if under_protected_dir(exe, protect_dirs) {
+        return Some("inside a protected game folder");
+    }
+    keep_reason(name, exe)
+}
+
 /// The single decision table. Pure so the matrix is unit-testable.
 pub fn decide(
     name: &str,
@@ -274,22 +344,10 @@ pub fn decide(
     same_user: bool,
     opts: &OptimizeOptions,
 ) -> (Verdict, String) {
-    if !same_user {
-        return (Verdict::Keep, "another user / system account".to_string());
-    }
-    if is_system_critical(name) {
-        return (
-            Verdict::Keep,
-            "session-critical Windows process".to_string(),
-        );
-    }
-    if under_protected_dir(exe, &opts.protect_dirs) {
-        return (Verdict::Keep, "inside a protected game folder".to_string());
-    }
-    if let Some(reason) = keep_reason(name, exe) {
+    if let Some(reason) = safety_keep_reason(name, exe, same_user, &opts.protect_dirs) {
         return (Verdict::Keep, reason.to_string());
     }
-    let threshold_kb = opts.min_memory_mb as u64 * 1024;
+    let threshold_kb = u64::from(opts.min_memory_mb) * 1024;
     if memory_kb < threshold_kb {
         return (
             Verdict::Keep,
@@ -300,6 +358,56 @@ pub fn decide(
         Verdict::Close,
         "memory-hungry, not on the whitelist".to_string(),
     )
+}
+
+#[derive(Debug, Clone)]
+struct ProcessSnapshot {
+    pid: u32,
+    name: String,
+    exe: String,
+    memory_kb: u64,
+    user: String,
+    same_user: bool,
+}
+
+fn classify_processes(
+    snapshots: Vec<ProcessSnapshot>,
+    opts: &OptimizeOptions,
+) -> Vec<ProcessEntry> {
+    let mut app_totals_kb: HashMap<String, u64> = HashMap::new();
+
+    for snap in &snapshots {
+        if safety_keep_reason(&snap.name, &snap.exe, snap.same_user, &opts.protect_dirs).is_none()
+            && !is_generic_runtime(&snap.name)
+        {
+            *app_totals_kb.entry(lower(&snap.name)).or_insert(0) += snap.memory_kb;
+        }
+    }
+
+    let mut entries = Vec::with_capacity(snapshots.len());
+    for snap in snapshots {
+        let effective_kb = if is_generic_runtime(&snap.name) {
+            snap.memory_kb
+        } else {
+            app_totals_kb
+                .get(&lower(&snap.name))
+                .copied()
+                .unwrap_or(snap.memory_kb)
+        };
+        let (verdict, reason) = decide(&snap.name, &snap.exe, effective_kb, snap.same_user, opts);
+
+        entries.push(ProcessEntry {
+            pid: snap.pid,
+            name: snap.name,
+            exe: snap.exe,
+            memory_kb: snap.memory_kb,
+            user: snap.user,
+            verdict,
+            reason,
+        });
+    }
+    entries.sort_by_key(|entry| std::cmp::Reverse(entry.memory_kb));
+    entries
 }
 
 fn current_user(sys: &System) -> Option<String> {
@@ -316,7 +424,7 @@ pub fn preview(opts: &OptimizeOptions) -> RamPreview {
     sys.refresh_processes();
     let me = current_user(&sys);
 
-    let mut entries = Vec::new();
+    let mut snapshots = Vec::new();
     for (pid, process) in sys.processes() {
         let name = process.name().to_string();
         let exe = process
@@ -328,22 +436,17 @@ pub fn preview(opts: &OptimizeOptions) -> RamPreview {
             .user_id()
             .map(|uid| uid.to_string())
             .unwrap_or_default();
-        let same_user = match &me {
-            Some(me) => user == *me,
-            None => false,
-        };
-        let (verdict, reason) = decide(&name, &exe, memory_kb, same_user, opts);
-        entries.push(ProcessEntry {
+        let same_user = me.as_ref().is_some_and(|me| user == *me);
+        snapshots.push(ProcessSnapshot {
             pid: pid.as_u32(),
             name,
             exe,
             memory_kb,
             user,
-            verdict,
-            reason,
+            same_user,
         });
     }
-    entries.sort_by_key(|entry| std::cmp::Reverse(entry.memory_kb));
+    let entries = classify_processes(snapshots, opts);
 
     RamPreview {
         entries,
@@ -391,6 +494,126 @@ fn summarize_close_outcomes(
     (closed, failed, reclaimed_kb)
 }
 
+struct ActiveTarget {
+    pid: u32,
+    name: String,
+    snapshot_kb: u64,
+    start_time: u64,
+    recorded_kb: u64,
+}
+
+fn is_same_live_process(sys: &System, pid: u32, name: &str, start_time: u64) -> bool {
+    let Some(proc_info) = sys.process(Pid::from_u32(pid)) else {
+        return false;
+    };
+    if !proc_info.name().eq_ignore_ascii_case(name) {
+        return false;
+    }
+    start_time == 0 || proc_info.start_time() == start_time
+}
+
+#[cfg(target_os = "windows")]
+struct OwnedHandle(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(target_os = "windows")]
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a valid non-null process handle returned by `OpenProcess`.
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn send_wm_close_to_pids(target_pids: &HashSet<u32>) {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
+    };
+
+    if target_pids.is_empty() {
+        return;
+    }
+
+    unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to the `HashSet<u32>` alive for the entire synchronous `EnumWindows` call.
+        let pids = unsafe { &*(lparam as *const HashSet<u32>) };
+        let mut window_pid = 0u32;
+        // SAFETY: `hwnd` is supplied by `EnumWindows` and `window_pid` is writable stack memory.
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut window_pid);
+        }
+        if pids.contains(&window_pid) {
+            // SAFETY: `hwnd` is a valid top-level window enumerated by `EnumWindows`.
+            let visible = unsafe { IsWindowVisible(hwnd) != 0 };
+            if visible {
+                // SAFETY: `PostMessageW` posts `WM_CLOSE` asynchronously without blocking the enumerator.
+                unsafe {
+                    let _ = PostMessageW(hwnd, WM_CLOSE, 0, 0);
+                }
+            }
+        }
+        1
+    }
+
+    let ptr = std::ptr::from_ref(target_pids) as LPARAM;
+    // SAFETY: `enum_windows_proc` reads `target_pids` only during this synchronous `EnumWindows` invocation.
+    unsafe {
+        let _ = EnumWindows(Some(enum_windows_proc), ptr);
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn force_terminate_pid_win32(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_PARAMETER, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{
+        GetExitCodeProcess, OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
+
+    // SAFETY: `OpenProcess` takes plain integer flags and a PID and returns null on failure.
+    let raw = unsafe {
+        OpenProcess(
+            PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    };
+    if raw.is_null() {
+        // SAFETY: `GetLastError` reads the calling thread's last Win32 error code.
+        let err = unsafe { GetLastError() };
+        return err == ERROR_INVALID_PARAMETER;
+    }
+    let handle = OwnedHandle(raw);
+    // SAFETY: `handle.0` is an open handle with `PROCESS_TERMINATE` access.
+    if unsafe { TerminateProcess(handle.0, 1) } != 0 {
+        return true;
+    }
+    let mut exit_code = 0u32;
+    // SAFETY: `handle.0` has `PROCESS_QUERY_LIMITED_INFORMATION` and `exit_code` is writable stack storage.
+    if unsafe { GetExitCodeProcess(handle.0, &mut exit_code) } != 0 {
+        return exit_code != STILL_ACTIVE.cast_unsigned();
+    }
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn taskkill_fallback_pids(pids: &[u32]) {
+    if pids.is_empty() {
+        return;
+    }
+    let mut cmd = Command::new("taskkill.exe");
+    cmd.args(["/F", "/T"]);
+    for pid in pids {
+        cmd.arg("/PID").arg(pid.to_string());
+    }
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    let _ = cmd.output();
+}
+
 /// Ask a process with a window to close gracefully (`WM_CLOSE`), then terminate
 /// whatever survives. Returns `(closed, failed, pre_gone, reclaimed_kb)`.
 fn close_candidates(candidates: &[&ProcessEntry]) -> (Vec<String>, Vec<String>, Vec<String>, u64) {
@@ -401,13 +624,19 @@ fn close_candidates(candidates: &[&ProcessEntry]) -> (Vec<String>, Vec<String>, 
     // 0. Guard against PID reuse or processes that exited before signalling.
     let mut sys = System::new_all();
     sys.refresh_processes();
-    let mut active: Vec<&ProcessEntry> = Vec::new();
+    let mut active: Vec<ActiveTarget> = Vec::new();
     let mut pre_gone = Vec::new();
     for entry in candidates {
         let pid = Pid::from_u32(entry.pid);
         match sys.process(pid) {
             Some(proc_info) if proc_info.name().eq_ignore_ascii_case(&entry.name) => {
-                active.push(*entry);
+                active.push(ActiveTarget {
+                    pid: entry.pid,
+                    name: entry.name.clone(),
+                    snapshot_kb: entry.memory_kb,
+                    start_time: proc_info.start_time(),
+                    recorded_kb: entry.memory_kb,
+                });
             }
             _ => pre_gone.push(entry.name.clone()),
         }
@@ -416,45 +645,86 @@ fn close_candidates(candidates: &[&ProcessEntry]) -> (Vec<String>, Vec<String>, 
         return (Vec::new(), Vec::new(), pre_gone, 0);
     }
 
-    // 1. Graceful pass through the Win32 API exposed by PowerShell. Batching
-    //    keeps one hidden PowerShell start-up for the whole set.
-    let ids = active
-        .iter()
-        .map(|entry| entry.pid.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let script = format!(
-        "Get-Process -Id {ids} -ErrorAction SilentlyContinue | ForEach-Object {{ [void]$_.CloseMainWindow() }}; Start-Sleep -Milliseconds 900"
-    );
-    let mut ps_cmd = Command::new("powershell");
-    ps_cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+    // 1. Graceful pass via Win32 WM_CLOSE without spawning a PowerShell subprocess.
     #[cfg(target_os = "windows")]
-    ps_cmd.creation_flags(CREATE_NO_WINDOW);
-    let _ = ps_cmd.output();
+    {
+        let target_pids: HashSet<u32> = active.iter().map(|target| target.pid).collect();
+        send_wm_close_to_pids(&target_pids);
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            sys.refresh_processes();
+            let any_alive = active.iter().any(|target| {
+                is_same_live_process(&sys, target.pid, &target.name, target.start_time)
+            });
+            if !any_alive {
+                break;
+            }
+        }
+    }
 
-    // 2. Reconcile graceful exits and terminate the survivors.
+    // 2. Terminate genuine survivors.
     sys.refresh_processes();
-    let mut outcomes = Vec::with_capacity(active.len());
-    for entry in active {
-        let pid = Pid::from_u32(entry.pid);
-        let post_state = match sys.process(pid) {
-            Some(process) if process.name().eq_ignore_ascii_case(&entry.name) => {
-                let memory_kb = process.memory() / 1024;
-                if process.kill() {
-                    Some(Ok(memory_kb))
-                } else {
-                    Some(Err(()))
+    #[cfg(target_os = "windows")]
+    let mut fallback_pids = Vec::new();
+    for target in &mut active {
+        if let Some(process) = sys.process(Pid::from_u32(target.pid)) {
+            if is_same_live_process(&sys, target.pid, &target.name, target.start_time) {
+                let live_kb = (process.memory() / 1024).max(target.snapshot_kb);
+                target.recorded_kb = live_kb;
+                #[cfg(target_os = "windows")]
+                {
+                    if !force_terminate_pid_win32(target.pid) {
+                        fallback_pids.push(target.pid);
+                    }
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    let _ = process.kill();
                 }
             }
-            // Exited during WM_CLOSE (or PID already recycled): graceful close succeeded.
-            _ => None,
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    taskkill_fallback_pids(&fallback_pids);
+
+    // 3. Poll briefly for OS process teardown, then reconcile strictly from liveness.
+    let teardown_deadline = Instant::now() + Duration::from_millis(600);
+    loop {
+        sys.refresh_processes();
+        let any_alive = active
+            .iter()
+            .any(|target| is_same_live_process(&sys, target.pid, &target.name, target.start_time));
+        if !any_alive || Instant::now() >= teardown_deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let mut outcomes = Vec::with_capacity(active.len());
+    for target in active {
+        let post_state = if is_same_live_process(&sys, target.pid, &target.name, target.start_time)
+        {
+            crate::desk_log_warn!(
+                "play",
+                "could not close {} (PID {})",
+                target.name,
+                target.pid
+            );
+            Some(Err(()))
+        } else if target.recorded_kb != target.snapshot_kb {
+            Some(Ok(target.recorded_kb))
+        } else {
+            None
         };
         outcomes.push(CandidateKillOutcome {
-            name: entry.name.clone(),
-            snapshot_kb: entry.memory_kb,
+            name: target.name,
+            snapshot_kb: target.snapshot_kb,
             post_state,
         });
     }
+
     let (closed, failed, reclaimed_kb) = summarize_close_outcomes(outcomes);
     (closed, failed, pre_gone, reclaimed_kb)
 }
@@ -463,6 +733,7 @@ fn close_candidates(candidates: &[&ProcessEntry]) -> (Vec<String>, Vec<String>, 
 fn partition_close_candidates<'a>(
     entries: &'a [ProcessEntry],
     exclude_pids: &[u32],
+    exclude_names: &[String],
 ) -> (Vec<&'a ProcessEntry>, Vec<String>) {
     let mut candidates = Vec::new();
     let mut excluded_kept = Vec::new();
@@ -470,7 +741,11 @@ fn partition_close_candidates<'a>(
         .iter()
         .filter(|entry| entry.verdict == Verdict::Close)
     {
-        if exclude_pids.contains(&entry.pid) {
+        let excluded_by_pid = exclude_pids.contains(&entry.pid);
+        let excluded_by_name = exclude_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(&entry.name));
+        if excluded_by_pid || excluded_by_name {
             excluded_kept.push(format!("{} (excluded by user)", entry.name));
         } else {
             candidates.push(entry);
@@ -482,7 +757,8 @@ fn partition_close_candidates<'a>(
 /// Run the optimizer and return what happened. Never panics on a live system.
 pub fn optimize(opts: &OptimizeOptions) -> OptimizeReport {
     let entries = plan(opts);
-    let (candidates, mut kept) = partition_close_candidates(&entries, &opts.exclude_pids);
+    let (candidates, mut kept) =
+        partition_close_candidates(&entries, &opts.exclude_pids, &opts.exclude_names);
 
     let (closed, failed, gone, reclaimed_kb) = close_candidates(&candidates);
 
@@ -505,6 +781,143 @@ pub fn optimize(opts: &OptimizeOptions) -> OptimizeReport {
     }
 }
 
+fn has_xbox_gamebar_package<'a>(packages: impl IntoIterator<Item = &'a str>) -> Option<bool> {
+    let mut saw_any = false;
+    for pkg in packages {
+        saw_any = true;
+        let pkg_lower = pkg.to_ascii_lowercase();
+        if pkg_lower == "microsoft.xboxgamingoverlay"
+            || pkg_lower.starts_with("microsoft.xboxgamingoverlay_")
+        {
+            return Some(true);
+        }
+    }
+    if saw_any {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn is_xbox_gamebar_installed() -> Option<bool> {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let packages = hkcu
+        .open_subkey(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel\Repository\Packages")
+        .ok()?;
+    let names: Vec<String> = packages.enum_keys().flatten().collect();
+    has_xbox_gamebar_package(names.iter().map(String::as_str))
+}
+
+#[cfg(target_os = "windows")]
+fn set_hkcu_dword_if_needed(
+    hkcu: &winreg::RegKey,
+    subkey: &str,
+    value_name: &str,
+    target: u32,
+) -> std::io::Result<bool> {
+    let (key, _) = hkcu.create_subkey(subkey)?;
+    if let Ok(current) = key.get_value::<u32, _>(value_name) {
+        if current == target {
+            return Ok(false);
+        }
+    }
+    key.set_value(value_name, &target)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "windows")]
+fn set_reg_string_if_needed(
+    key: &winreg::RegKey,
+    value_name: &str,
+    target: &str,
+) -> std::io::Result<bool> {
+    if let Ok(current) = key.get_value::<String, _>(value_name) {
+        if current == target {
+            return Ok(false);
+        }
+    }
+    key.set_value(value_name, &target)?;
+    Ok(true)
+}
+
+#[cfg(target_os = "windows")]
+fn neutralize_hkcu_protocol_if_unhandled(
+    hkcu: &winreg::RegKey,
+    protocol: &str,
+) -> std::io::Result<bool> {
+    let command_subkey = format!(r"Software\Classes\{protocol}\shell\open\command");
+    if hkcu.open_subkey(&command_subkey).is_ok() {
+        return Ok(false);
+    }
+
+    let protocol_subkey = format!(r"Software\Classes\{protocol}");
+    let (key, _) = hkcu.create_subkey(&protocol_subkey)?;
+    let mut changed = false;
+    changed |= set_reg_string_if_needed(&key, "", &format!("URL:{protocol}"))?;
+    changed |= set_reg_string_if_needed(&key, "URL Protocol", "")?;
+    changed |= set_reg_string_if_needed(&key, "NoOpenWith", "")?;
+    Ok(changed)
+}
+
+#[cfg(target_os = "windows")]
+fn suppress_missing_gamebar_prompts() {
+    use winreg::enums::HKEY_CURRENT_USER;
+    use winreg::RegKey;
+
+    if is_xbox_gamebar_installed() != Some(false) {
+        return;
+    }
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let mut changed = false;
+
+    for (subkey, value_name, target) in [
+        (
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\GameDVR",
+            "AppCaptureEnabled",
+            0u32,
+        ),
+        (r"System\GameConfigStore", "GameDVR_Enabled", 0u32),
+        (
+            r"Software\Microsoft\GameBar",
+            "UseNexusForGameBarEnabled",
+            0u32,
+        ),
+        (r"Software\Microsoft\GameBar", "ShowStartupPanel", 0u32),
+    ] {
+        match set_hkcu_dword_if_needed(&hkcu, subkey, value_name, target) {
+            Ok(did_change) => changed |= did_change,
+            Err(error) => crate::desk_log_warn!(
+                "play",
+                "failed to update HKCU\\{subkey}\\{value_name}: {error}"
+            ),
+        }
+    }
+
+    for protocol in ["ms-gamebar", "ms-gamebarservices", "ms-gamingoverlay"] {
+        match neutralize_hkcu_protocol_if_unhandled(&hkcu, protocol) {
+            Ok(did_change) => changed |= did_change,
+            Err(error) => {
+                crate::desk_log_warn!("play", "failed to neutralize protocol {protocol}: {error}");
+            }
+        }
+    }
+
+    if changed {
+        crate::desk_log_info!(
+            "play",
+            "Xbox Game Bar is not installed; suppressed Windows GameDVR and ms-gamebar prompts"
+        );
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn suppress_missing_gamebar_prompts() {}
+
 /// Launch a Steam game through the Steam client (`steam.exe -applaunch <appid>`
 /// when a valid Steam install root is configured, or the OS URL handler for
 /// `steam://run/<appid>` as a fallback).
@@ -513,6 +926,7 @@ pub fn optimize(opts: &OptimizeOptions) -> OptimizeReport {
 /// AetherDLL injection, so a directly spawned game executable would run without
 /// the DRM/lua layer the library exists for.
 pub fn launch_steam_game(app_id: u32, steam_path: Option<&Path>) -> Result<(), String> {
+    suppress_missing_gamebar_prompts();
     let mut cmd = build_steam_launch_command(app_id, steam_path);
     let target = cmd.get_program().to_string_lossy().into_owned();
     crate::desk_log_info!("play", "launching app {app_id} via {target}");
@@ -603,11 +1017,12 @@ mod tests {
             min_memory_mb,
             protect_dirs: protect_dirs.iter().map(|dir| dir.to_string()).collect(),
             exclude_pids: Vec::new(),
+            exclude_names: Vec::new(),
         }
     }
 
     #[test]
-    fn excluded_pids_are_kept_and_reported() {
+    fn excluded_pids_and_names_are_kept_and_reported() {
         let entries = vec![
             ProcessEntry {
                 pid: 101,
@@ -627,11 +1042,27 @@ mod tests {
                 verdict: Verdict::Close,
                 reason: "memory-hungry".to_string(),
             },
+            ProcessEntry {
+                pid: 303,
+                name: "Discord.exe".to_string(),
+                exe: "C:/discord.exe".to_string(),
+                memory_kb: 250 * 1024,
+                user: "me".to_string(),
+                verdict: Verdict::Close,
+                reason: "memory-hungry".to_string(),
+            },
         ];
-        let (candidates, kept) = partition_close_candidates(&entries, &[101]);
+        let (candidates, kept) =
+            partition_close_candidates(&entries, &[101], &["discord.exe".to_string()]);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].pid, 202);
-        assert_eq!(kept, vec!["chrome.exe (excluded by user)"]);
+        assert_eq!(
+            kept,
+            vec![
+                "chrome.exe (excluded by user)",
+                "Discord.exe (excluded by user)"
+            ]
+        );
     }
 
     #[test]
@@ -649,7 +1080,15 @@ mod tests {
 
     #[test]
     fn session_critical_processes_are_kept() {
-        for name in ["csrss.exe", "winlogon.exe", "dwm.exe", "explorer.exe"] {
+        for name in [
+            "csrss.exe",
+            "winlogon.exe",
+            "dwm.exe",
+            "explorer.exe",
+            "conhost.exe",
+            "dllhost.exe",
+            "applicationframehost.exe",
+        ] {
             let (verdict, _) = decide(
                 name,
                 "C:/Windows/System32/x.exe",
@@ -808,5 +1247,141 @@ mod tests {
         assert_eq!(closed, vec!["chrome.exe", "code.exe"]);
         assert_eq!(failed, vec!["locked.exe"]);
         assert_eq!(reclaimed_kb, 510 * 1024);
+    }
+
+    #[test]
+    fn classify_processes_closes_multi_process_app_when_group_meets_threshold() {
+        let snapshots = vec![
+            ProcessSnapshot {
+                pid: 1,
+                name: "chrome.exe".to_string(),
+                exe: "C:/Chrome/chrome.exe".to_string(),
+                memory_kb: 40 * 1024,
+                user: "me".to_string(),
+                same_user: true,
+            },
+            ProcessSnapshot {
+                pid: 2,
+                name: "chrome.exe".to_string(),
+                exe: "C:/Chrome/chrome.exe".to_string(),
+                memory_kb: 140 * 1024,
+                user: "me".to_string(),
+                same_user: true,
+            },
+        ];
+        let entries = classify_processes(snapshots, &opts(150, &[]));
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.verdict == Verdict::Close));
+    }
+
+    #[test]
+    fn classify_processes_never_promotes_protected_or_other_user_process() {
+        let snapshots = vec![
+            ProcessSnapshot {
+                pid: 1,
+                name: "app.exe".to_string(),
+                exe: "C:/Steam/steamapps/common/Game/app.exe".to_string(),
+                memory_kb: 300 * 1024,
+                user: "me".to_string(),
+                same_user: true,
+            },
+            ProcessSnapshot {
+                pid: 2,
+                name: "app.exe".to_string(),
+                exe: "C:/Temp/app.exe".to_string(),
+                memory_kb: 200 * 1024,
+                user: "other".to_string(),
+                same_user: false,
+            },
+            ProcessSnapshot {
+                pid: 3,
+                name: "app.exe".to_string(),
+                exe: "C:/Other/app.exe".to_string(),
+                memory_kb: 180 * 1024,
+                user: "me".to_string(),
+                same_user: true,
+            },
+        ];
+        let entries = classify_processes(snapshots, &opts(150, &["C:/Steam/steamapps/common"]));
+        let by_pid: HashMap<u32, Verdict> =
+            entries.into_iter().map(|e| (e.pid, e.verdict)).collect();
+        assert_eq!(by_pid[&1], Verdict::Keep);
+        assert_eq!(by_pid[&2], Verdict::Keep);
+        assert_eq!(by_pid[&3], Verdict::Close);
+    }
+
+    #[test]
+    fn classify_processes_keeps_generic_runtimes_per_pid() {
+        let snapshots = vec![
+            ProcessSnapshot {
+                pid: 10,
+                name: "node.exe".to_string(),
+                exe: "C:/node/node.exe".to_string(),
+                memory_kb: 100 * 1024,
+                user: "me".to_string(),
+                same_user: true,
+            },
+            ProcessSnapshot {
+                pid: 11,
+                name: "python.exe".to_string(),
+                exe: "C:/py/python.exe".to_string(),
+                memory_kb: 90 * 1024,
+                user: "me".to_string(),
+                same_user: true,
+            },
+            ProcessSnapshot {
+                pid: 12,
+                name: "node.exe".to_string(),
+                exe: "C:/node/node.exe".to_string(),
+                memory_kb: 90 * 1024,
+                user: "me".to_string(),
+                same_user: true,
+            },
+        ];
+        let entries = classify_processes(snapshots, &opts(150, &[]));
+        assert!(entries.iter().all(|entry| entry.verdict == Verdict::Keep));
+    }
+
+    #[test]
+    fn classify_processes_keeps_multi_process_app_below_combined_threshold() {
+        let snapshots = vec![
+            ProcessSnapshot {
+                pid: 1,
+                name: "small.exe".to_string(),
+                exe: "C:/small/small.exe".to_string(),
+                memory_kb: 40 * 1024,
+                user: "me".to_string(),
+                same_user: true,
+            },
+            ProcessSnapshot {
+                pid: 2,
+                name: "small.exe".to_string(),
+                exe: "C:/small/small.exe".to_string(),
+                memory_kb: 60 * 1024,
+                user: "me".to_string(),
+                same_user: true,
+            },
+        ];
+        let entries = classify_processes(snapshots, &opts(150, &[]));
+        assert!(entries.iter().all(|entry| entry.verdict == Verdict::Keep));
+    }
+
+    #[test]
+    fn has_xbox_gamebar_package_handles_empty_present_and_absent() {
+        assert_eq!(has_xbox_gamebar_package(std::iter::empty::<&str>()), None);
+        assert_eq!(
+            has_xbox_gamebar_package([
+                "Microsoft.WindowsTerminal_1.0_x64",
+                "Microsoft.XboxGamingOverlay_7.225_x64__8wekyb3d8bbwe",
+            ]),
+            Some(true)
+        );
+        assert_eq!(
+            has_xbox_gamebar_package([
+                "Microsoft.WindowsTerminal_1.0_x64",
+                "Microsoft.Paint_11.0_x64",
+            ]),
+            Some(false)
+        );
     }
 }

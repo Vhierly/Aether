@@ -86,6 +86,11 @@ const summarizeNames = (names: string[]): Array<{ name: string; count: number }>
   return order.map((name) => ({ name, count: counts.get(name) ?? 1 }));
 };
 
+const formatNameSummary = (names: string[]): string =>
+  summarizeNames(names)
+    .map((item) => (item.count > 1 ? `${item.name} ×${item.count}` : item.name))
+    .join(', ');
+
 /**
  * Pre-launch gate for "Play".
  *
@@ -218,6 +223,7 @@ export const PlayGameModal = ({ game, onClose }: PlayGameModalProps) => {
         minMemoryMb,
         skipOptimize,
         excludePids: skipOptimize ? [] : excludedPids,
+        excludeNames: skipOptimize ? [] : Array.from(excludedApps).sort(),
       });
       setResult(report);
     } catch (err: unknown) {
@@ -275,10 +281,12 @@ export const PlayGameModal = ({ game, onClose }: PlayGameModalProps) => {
                   </ul>
                 )}
                 {report.failed.length > 0 && (
-                  <p className="uninstall-modal-copy">Could not close: {report.failed.join(', ')}.</p>
+                  <p className="uninstall-modal-copy">Could not close: {formatNameSummary(report.failed)}.</p>
                 )}
                 {report.gone.length > 0 && (
-                  <p className="uninstall-modal-copy">Already closed by themselves: {report.gone.join(', ')}.</p>
+                  <p className="uninstall-modal-copy">
+                    Already closed by themselves: {formatNameSummary(report.gone)}.
+                  </p>
                 )}
               </>
             )

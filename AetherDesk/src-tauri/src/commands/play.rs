@@ -20,13 +20,19 @@ pub struct PlayReport {
     pub message: String,
 }
 
-fn options(app: &AppHandle, min_memory_mb: Option<u32>, exclude_pids: Vec<u32>) -> OptimizeOptions {
+fn options(
+    app: &AppHandle,
+    min_memory_mb: Option<u32>,
+    exclude_pids: Vec<u32>,
+    exclude_names: Vec<String>,
+) -> OptimizeOptions {
     let protect_dirs =
         ram_optimizer::protected_dirs(configured_steam_path(app).map(PathBuf::from).as_deref());
     OptimizeOptions {
         min_memory_mb: min_memory_mb.unwrap_or(150),
         protect_dirs,
         exclude_pids,
+        exclude_names,
     }
 }
 
@@ -36,13 +42,14 @@ pub async fn preview_ram_optimizer(
     app: AppHandle,
     min_memory_mb: Option<u32>,
 ) -> Result<RamPreview, String> {
-    let opts = options(&app, min_memory_mb, Vec::new());
+    let opts = options(&app, min_memory_mb, Vec::new(), Vec::new());
     tokio::task::spawn_blocking(move || ram_optimizer::preview(&opts))
         .await
         .map_err(|error| format!("RAM preview task failed: {error}"))
 }
 
-/// Optionally close the planned processes (respecting `exclude_pids`), then launch `app_id` through Steam.
+/// Optionally close the planned processes (respecting `exclude_pids` and
+/// `exclude_names`), then launch `app_id` through Steam.
 #[tauri::command]
 pub async fn optimize_and_launch_game(
     app: AppHandle,
@@ -50,6 +57,7 @@ pub async fn optimize_and_launch_game(
     min_memory_mb: Option<u32>,
     skip_optimize: Option<bool>,
     exclude_pids: Option<Vec<u32>>,
+    exclude_names: Option<Vec<String>>,
 ) -> Result<PlayReport, String> {
     let steam_path = configured_steam_path(&app).map(PathBuf::from);
     if skip_optimize.unwrap_or(false) {
@@ -64,7 +72,12 @@ pub async fn optimize_and_launch_game(
         .await
         .map_err(|error| format!("Launch task failed: {error}"))?;
     }
-    let opts = options(&app, min_memory_mb, exclude_pids.unwrap_or_default());
+    let opts = options(
+        &app,
+        min_memory_mb,
+        exclude_pids.unwrap_or_default(),
+        exclude_names.unwrap_or_default(),
+    );
     tokio::task::spawn_blocking(move || {
         let report = ram_optimizer::optimize(&opts);
         ram_optimizer::launch_steam_game(app_id, steam_path.as_deref())?;

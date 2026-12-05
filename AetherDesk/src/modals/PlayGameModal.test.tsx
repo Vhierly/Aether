@@ -76,6 +76,7 @@ describe('PlayGameModal', () => {
         minMemoryMb: 150,
         skipOptimize: true,
         excludePids: [],
+        excludeNames: [],
       })
     );
     expect(await screen.findByText(/Launched directly without closing background applications/)).toBeInTheDocument();
@@ -126,6 +127,7 @@ describe('PlayGameModal', () => {
         minMemoryMb: 150,
         skipOptimize: false,
         excludePids: [101, 102],
+        excludeNames: ['chrome.exe'],
       })
     );
     expect(await screen.findByText('×2')).toBeInTheDocument();
@@ -146,5 +148,35 @@ describe('PlayGameModal', () => {
       })
     );
     expect(localStorage.getItem('aether.play_min_mb')).toBe('250');
+  });
+
+  it('summarizes duplicate failed and gone process names in the post-launch report', async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation(async (command: string) => {
+      if (command === 'preview_ram_optimizer') {
+        return preview([entry({ pid: 101, name: 'locked.exe', memoryKb: 200 * 1024 })]);
+      }
+      if (command === 'optimize_and_launch_game') {
+        return {
+          launched: true,
+          message: 'Launched Steam app 730.',
+          report: {
+            closed: [],
+            failed: ['locked.exe', 'locked.exe'],
+            kept: [],
+            reclaimedKb: 0,
+            gone: ['helper.exe', 'helper.exe'],
+          },
+        };
+      }
+      return null;
+    });
+
+    render(<PlayGameModal game={{ appId: '730', name: 'Counter-Strike 2', installed: true }} onClose={() => {}} />);
+
+    await user.click(await screen.findByRole('button', { name: 'Optimize & Play' }));
+
+    expect(await screen.findByText(/Could not close: locked\.exe ×2\./)).toBeInTheDocument();
+    expect(screen.getByText(/Already closed by themselves: helper\.exe ×2\./)).toBeInTheDocument();
   });
 });
